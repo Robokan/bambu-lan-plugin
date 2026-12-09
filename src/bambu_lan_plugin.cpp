@@ -332,8 +332,11 @@ struct Mqtt {
         auto end = Clock::now() + std::chrono::milliseconds(timeout_ms);
         for (;;) {
             if (next_packet(type, flags, body)) return true;
-            if (!read_available()) return false;
+            // The printer may answer and close at once (a refused login: CONNACK 5,
+            // then the end): take what arrived before the close first.
+            bool open = read_available();
             if (next_packet(type, flags, body)) return true;
+            if (!open) return false;
             int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now()).count();
             if (left <= 0 || stop) return false;
             pollfd p{fd, POLLIN, 0};
@@ -454,7 +457,7 @@ static Agent* A(void* p) { return static_cast<Agent*>(p); }
 static void run_connection(std::shared_ptr<Core> core, std::shared_ptr<Mqtt> m)
 {
     while (!m->stop && !core->closing) {
-        if (!m->read_available()) break;
+        bool open = m->read_available();      // what arrived before a close is still handed on
         uint8_t t, f;
         std::string body;
         while (m->next_packet(t, f, body)) {
@@ -470,6 +473,7 @@ static void run_connection(std::shared_ptr<Core> core, std::shared_ptr<Mqtt> m)
                 if (fn && !m->stop && !core->closing) fn(m->dev_id, payload);
             }
         }
+        if (!open) break;
         if (Clock::now() - m->last_send > std::chrono::seconds(30) && !m->ping()) break;
         pollfd p{m->fd, POLLIN, 0};
         if (m->fd >= 0) poll(&p, 1, 200);
