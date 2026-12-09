@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""
+bambu-print: send a sliced print to a Bambu Lab printer over the local
+network (LAN mode), without Bambu's network plugin.
+
+  bambu-print model.gcode.3mf            upload it and start plate 1
+  bambu-print model.gcode.3mf --plate 2  start plate 2 of it
+  bambu-print model.gcode.3mf --upload-only
+  bambu-print --status                   what the printer is doing
+  bambu-print --stop | --pause | --resume
+
+The file is the one Bambu Studio exports after slicing (File > Export >
+Export plate sliced file, or "Export all sliced file"): a .gcode.3mf.
+
+How it talks to the printer (what Bambu Studio's plugin does in LAN mode):
+  - the file goes to the printer's SD card by FTPS (implicit TLS, port 990,
+    user "bblp", the LAN access code as password);
+  - the print is started, and status read, by MQTT over TLS (port 8883, same
+    login), topics device/<serial>/request and device/<serial>/report.
+Newer firmware takes commands from tools other than Bambu's own only with
+the printer in LAN-only mode with Developer Mode on.
+
+Settings: ~/.config/bambu-print/printer.ini (made on first run, for you to
+fill in; readable by you alone).  Python's standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import configparser
+import ftplib
+import json
+import os
+import socket
+import ssl
+import struct
+import sys
+import time
+import zipfile
+
+CONFIG = os.path.expanduser("~/.config/bambu-print/printer.ini")
+TEMPLATE = """\
+# The printer, as its screen shows them:
+#   ip:          Settings > Network (WLAN / LAN) > IP address
+#   serial:      Settings > Device > Printer (serial number, e.g. 01P00A123456789)
+#   access_code: Settings > Network / LAN Only Mode > Access Code (8 characters)
+[printer]
+ip =
+serial =
+access_code =
+"""
+
+FTP_PORT = 990
+MQTT_PORT = 8883
+USER = "bblp"
+
+
+# ── settings ───────────────────────────────────────────────────────────────
+
+def load_config(path: str = CONFIG) -> dict:
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(TEMPLATE)
+        os.chmod(path, 0o600)
+        sys.exit(f"Made {path}: fill in the printer's ip, serial and access_code, then run this again.")
+    cp = configparser.ConfigParser()
+    cp.read(path)
+    p = cp["printer"] if cp.has_section("printer") else {}
+    out = {k: (p.get(k) or "").strip() for k in ("ip", "serial", "access_code")}
+    missing = [k for k, v in out.items() if not v]
+    if missing:
+        sys.exit(f"{path}: fill in {', '.join(missing)}.")
+    return out
+
+
+# ── the file ───────────────────────────────────────────────────────────────
+
+def plates_of(path: str) -> list:
+    """The sliced plates in a .gcode.3mf (Metadata/plate_N.gcode)."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+    except zipfile.BadZipFile:
+        return []
+    out = []
+    for n in names:
+        if n.startswith("Metadata/plate_") and n.endswith(".gcode"):
+            try:
+                out.append(int(n[len("Metadata/plate_"):-len(".gcode")]))
+            except ValueError:
+                pass
+    return sorted(out)
+
+
+# ── FTPS (implicit TLS) ────────────────────────────────────────────────────
+
+def _tls_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE        # (the printer's certificate is its own, signed by Bambu)
+    return ctx
+
+
+class ImplicitFTPS(ftplib.FTP_TLS):
+    """FTP_TLS with the control connection in TLS from the start (port 990),
+    the data connections reusing its TLS session (the printer requires it),
+    and no TLS shutdown at the end of a transfer (the printer does not answer
+    one, and the upload would hang)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._sock = None
+
+    @property
+    def sock(self):
+        return self._sock
+
+    @sock.setter
+    def sock(self, value):
+        if value is not None and not isinstance(value, ssl.SSLSocket):
+            value = self.context.wrap_socket(value)
+        self._sock = value
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            conn = self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session)
+        return conn, size
+
+    def store(self, name: str, fh, progress=None, blocksize: int = 64 * 1024):
+        self.voidcmd("TYPE I")
+        conn = self.transfercmd(f"STOR {name}")
+        sent = 0
+        try:
+            while True:
+                buf = fh.read(blocksize)
+                if not buf:
+                    break
+                conn.sendall(buf)
+                sent += len(buf)
+                if progress:
+                    progress(sent)
+        finally:
+            conn.close()
+        return self.voidresp()
+
+
+def upload(cfg: dict, path: str, name: str) -> None:
+    size = os.path.getsize(path)
+    ftp = ImplicitFTPS(context=_tls_context(), timeout=30)
+    ftp.connect(cfg["ip"], FTP_PORT)
+    ftp.login(USER, cfg["access_code"])
+    ftp.prot_p()
+    t0 = time.time()
+
+    def progress(n):
+        pct = 100.0 * n / max(size, 1)
+        rate = n / max(time.time() - t0, 1e-6) / 1e6
+        print(f"\r  uploading {name}: {pct:5.1f}%  {rate:4.1f} MB/s", end="", flush=True)
+    with open(path, "rb") as fh:
+        ftp.store(name, fh, progress)
+    print()
+    try:
+        ftp.quit()
+    except Exception:
+        ftp.close()
+
+
+# ── MQTT 3.1.1 (enough of it: connect, subscribe, publish, read) ───────────
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b, n = n % 128, n // 128
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _str(s: str) -> bytes:
+    b = s.encode()
+    return struct.pack("!H", len(b)) + b
+
+
+def connect_packet(client_id: str, user: str, password: str, keepalive: int = 60) -> bytes:
+    var = _str("MQTT") + bytes([4, 0xC2]) + struct.pack("!H", keepalive)    # 3.1.1; user, password, clean
+    body = var + _str(client_id) + _str(user) + _str(password)
+    return bytes([0x10]) + _varint(len(body)) + body
+
+
+def subscribe_packet(topic: str, packet_id: int = 1) -> bytes:
+    body = struct.pack("!H", packet_id) + _str(topic) + bytes([0])
+    return bytes([0x82]) + _varint(len(body)) + body
+
+
+def publish_packet(topic: str, payload: bytes) -> bytes:
+    body = _str(topic) + payload                                            # QoS 0: no packet id
+    return bytes([0x30]) + _varint(len(body)) + body
+
+
+def _read_exact(sock, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("the printer closed the connection")
+        buf += chunk
+    return buf
+
+
+def read_packet(sock):
+    """(packet type, flags, body)."""
+    first = _read_exact(sock, 1)[0]
+    mult, length = 1, 0
+    while True:
+        b = _read_exact(sock, 1)[0]
+        length += (b & 0x7F) * mult
+        if not b & 0x80:
+            break
+        mult *= 128
+    return first >> 4, first & 0x0F, _read_exact(sock, length)
+
+
+def parse_publish(flags: int, body: bytes):
+    """(topic, payload) of a PUBLISH's body."""
+    n = struct.unpack("!H", body[:2])[0]
+    topic = body[2:2 + n].decode(errors="replace")
+    rest = body[2 + n:]
+    if (flags >> 1) & 3:                       # QoS 1 / 2: a packet id first
+        rest = rest[2:]
+    return topic, rest
+
+
+class Printer:
+    def __init__(self, cfg: dict, timeout: float = 10.0):
+        self.cfg = cfg
+        raw = socket.create_connection((cfg["ip"], MQTT_PORT), timeout=timeout)
+        self.sock = _tls_context().wrap_socket(raw, server_hostname=cfg["ip"])
+        self.sock.sendall(connect_packet(f"bambu-print-{os.getpid()}", USER, cfg["access_code"]))
+        kind, _f, body = read_packet(self.sock)
+        if kind != 2 or len(body) < 2:
+            raise ConnectionError("no answer to MQTT connect")
+        if body[1] != 0:
+            reasons = {4: "wrong access code", 5: "not authorised"}
+            raise ConnectionError(f"the printer refused the login ({reasons.get(body[1], body[1])})")
+        self.sock.sendall(subscribe_packet(f"device/{cfg['serial']}/report"))
+        self.seq = int(time.time()) % 100000
+
+    def send(self, message: dict):
+        self.seq += 1
+        for v in message.values():
+            if isinstance(v, dict):
+                v.setdefault("sequence_id", str(self.seq))
+        self.sock.sendall(publish_packet(f"device/{self.cfg['serial']}/request", json.dumps(message).encode()))
+
+    def reports(self, seconds: float):
+        """The printer's report messages (dicts) for up to ``seconds``."""
+        end = time.time() + seconds
+        while time.time() < end:
+            self.sock.settimeout(max(0.1, end - time.time()))
+            try:
+                kind, flags, body = read_packet(self.sock)
+            except (socket.timeout, TimeoutError):
+                return
+            if kind == 3:
+                _topic, payload = parse_publish(flags, body)
+                try:
+                    yield json.loads(payload)
+                except ValueError:
+                    pass
+
+    def status(self, seconds: float = 6.0) -> dict:
+        """The printer's state: a full report asked for (pushall), merged."""
+        self.send({"pushing": {"command": "pushall", "version": 1, "push_target": 1}})
+        state = {}
+        for msg in self.reports(seconds):
+            if "print" in msg:
+                state.update(msg["print"])
+                if "gcode_state" in state and "mc_percent" in state:
+                    break
+        return state
+
+    def close(self):
+        try:
+            self.sock.sendall(bytes([0xE0, 0]))           # DISCONNECT
+        except Exception:
+            pass
+        self.sock.close()
+
+
+def start_message(name: str, plate: int, opts) -> dict:
+    return {"print": {
+        "command": "project_file",
+        "param": f"Metadata/plate_{plate}.gcode",
+        "url": f"file:///sdcard/{name}",
+        "file": name,
+        "subtask_name": os.path.splitext(os.path.splitext(name)[0])[0],
+        "project_id": "0", "profile_id": "0", "task_id": "0", "subtask_id": "0",
+        "md5": "",
+        "timelapse": bool(opts.timelapse),
+        "bed_type": "auto",
+        "bed_levelling": not opts.no_bed_level,
+        "bed_leveling": not opts.no_bed_level,
+        "flow_cali": bool(opts.flow_cali),
+        "vibration_cali": bool(opts.vibration_cali),
+        "layer_inspect": False,
+        "use_ams": bool(opts.ams),
+        "ams_mapping": [int(x) for x in opts.ams_mapping.split(",")] if opts.ams_mapping else [],
+    }}
+
+
+def show(state: dict):
+    if not state:
+        print("No report from the printer (is the serial number right?)")
+        return
+    g = state.get("gcode_state", "?")
+    pct = state.get("mc_percent")
+    left = state.get("mc_remaining_time")
+    job = state.get("subtask_name") or state.get("gcode_file") or ""
+    print(f"State:   {g}" + (f"  {pct}%" if pct is not None else "") + (f"  {left} min left" if left else ""))
+    if job:
+        print(f"Job:     {job}")
+    if "layer_num" in state:
+        print(f"Layer:   {state.get('layer_num')} of {state.get('total_layer_num', '?')}")
+    temps = [(k, state.get(k)) for k in ("nozzle_temper", "nozzle_target_temper", "bed_temper", "bed_target_temper")]
+    if any(v is not None for _k, v in temps):
+        print(f"Nozzle:  {state.get('nozzle_temper', '?')} / {state.get('nozzle_target_temper', '?')} C   "
+              f"Bed: {state.get('bed_temper', '?')} / {state.get('bed_target_temper', '?')} C")
+    if state.get("print_error"):
+        print(f"Error:   {state['print_error']}")
+
+
+# ── main ───────────────────────────────────────────────────────────────────
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Send a sliced .gcode.3mf to a Bambu printer over LAN.")
+    ap.add_argument("file", nargs="?", help="the sliced file (.gcode.3mf) Bambu Studio exported")
+    ap.add_argument("--plate", type=int, default=None, help="which plate to print (default: the first)")
+    ap.add_argument("--upload-only", action="store_true", help="put it on the SD card, do not start")
+    ap.add_argument("--ams", action="store_true", help="feed from the AMS")
+    ap.add_argument("--ams-mapping", default="", help="AMS slot per filament, e.g. 0,2 (with --ams)")
+    ap.add_argument("--no-bed-level", action="store_true", help="skip bed levelling")
+    ap.add_argument("--timelapse", action="store_true")
+    ap.add_argument("--flow-cali", action="store_true", help="flow calibration first")
+    ap.add_argument("--vibration-cali", action="store_true", help="vibration calibration first")
+    ap.add_argument("--status", action="store_true", help="show what the printer is doing")
+    ap.add_argument("--check-login", action="store_true",
+                    help="only try the access code (the file transfer's login): accepted or refused")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--pause", action="store_true")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--config", default=CONFIG, help=f"settings file (default {CONFIG})")
+    a = ap.parse_args(argv)
+
+    control = [c for c in ("stop", "pause", "resume") if getattr(a, c)]
+    if not a.file and not a.status and not control and not a.check_login:
+        ap.print_help()
+        return 2
+    cfg = load_config(a.config)
+
+    if a.check_login:
+        ftp = ImplicitFTPS(context=_tls_context(), timeout=15)
+        try:
+            ftp.connect(cfg["ip"], FTP_PORT)
+            ftp.login(USER, cfg["access_code"])
+        except ftplib.error_perm as e:
+            print(f"Access code refused by {cfg['ip']} ({e}).  Read it again on the printer's screen "
+                  "(LAN-only mode settings); it changes when LAN-only mode is switched off and on.")
+            return 1
+        except OSError as e:
+            sys.exit(f"Could not reach {cfg['ip']} on port {FTP_PORT}: {e}")
+        print(f"Access code accepted by {cfg['ip']}.")
+        try:
+            ftp.quit()
+        except Exception:
+            ftp.close()
+        return 0
+
+    if a.file:
+        path = os.path.abspath(a.file)
+        if not os.path.isfile(path):
+            sys.exit(f"No such file: {path}")
+        plates = plates_of(path)
+        if not plates:
+            sys.exit(f"{os.path.basename(path)} has no sliced plate in it: slice it in Bambu Studio and "
+                     "export it with File > Export > Export plate sliced file (.gcode.3mf).")
+        plate = a.plate if a.plate is not None else plates[0]
+        if plate not in plates:
+            sys.exit(f"No plate {plate} in it: it has plate {', '.join(map(str, plates))}.")
+        name = os.path.basename(path)
+        if not name.endswith(".gcode.3mf"):
+            name = os.path.splitext(name)[0] + ".gcode.3mf"
+        name = name.replace(" ", "_")
+        print(f"Printer {cfg['ip']}: sending {name} (plate {plate} of {', '.join(map(str, plates))})")
+        try:
+            upload(cfg, path, name)
+        except ftplib.error_perm as e:
+            sys.exit(f"The printer refused the upload: {e} (is the access code right? an SD card in it?)")
+        except OSError as e:
+            sys.exit(f"Could not reach the printer's file transfer (port {FTP_PORT}): {e}")
+        if a.upload_only:
+            print(f"On the SD card as {name}; start it from the printer's screen.")
+            return 0
+
+    try:
+        pr = Printer(cfg)
+    except OSError as e:
+        sys.exit(f"Could not reach the printer's control (port {MQTT_PORT}): {e}")
+    except ConnectionError as e:
+        sys.exit(str(e))
+    try:
+        if a.file:
+            pr.send(start_message(name, plate, a))
+            print("Start sent; waiting for the printer to take it...")
+            took = False
+            for msg in pr.reports(20.0):
+                p = msg.get("print", {})
+                if p.get("command") == "project_file" and p.get("result"):
+                    if str(p.get("result")).lower() != "success":
+                        print(f"The printer answered: {p.get('result')} {p.get('reason', '')}".rstrip())
+                        print("(Newer firmware takes prints from other tools only with Developer Mode on, "
+                              "in LAN-only mode.)")
+                        return 1
+                    took = True
+                if p.get("gcode_state") in ("PREPARE", "RUNNING", "SLICING") or took:
+                    took = True
+                    break
+            if took:
+                print("Printing.  bambu-print --status to follow it.")
+            else:
+                print("No answer yet: check the printer's screen.  If nothing happens, turn on Developer Mode "
+                      "(LAN-only mode settings) and send it again.")
+        for c in control:
+            pr.send({"print": {"command": c, "param": ""}})
+            print(f"{c.capitalize()} sent.")
+        if a.status or control:
+            show(pr.status())
+    finally:
+        pr.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
